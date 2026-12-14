@@ -1,0 +1,71 @@
+openapi: 3.0.3
+info:
+  title: Spendwise API
+  version: 1.0.0
+  contact:
+    name: Чепурных Артур
+paths:
+  /ping:
+    get:
+      responses:
+        "200":
+          description: ok
+  /api/auth/register:
+    post:
+      responses:
+        "201":
+          description: created
+  /api/auth/login:
+    post:
+      responses:
+        "200":
+          description: ok
+  /api/budgets:
+    get:
+      responses:
+        "200":
+          description: ok
+    post:
+      responses:
+        "201":
+          description: created
+  /api/transactions:
+    get:
+      responses:
+        "200":
+          description: ok
+    post:
+      responses:
+        "201":
+          description: created
+        "409":
+          description: budget exceeded
+  /api/reports/summary:
+    get:
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: ok
+  /api/transactions/export.csv:
+    get:
+      responses:
+        "200":
+          description: csv
+  /api/transactions/import.csv:
+    post:
+      responses:
+        "200":
+          description: ok
+  /api/transactions/bulk:
+    post:
+      responses:
+        "200":
+          description: ok

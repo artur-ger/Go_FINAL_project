@@ -1,0 +1,10 @@
+.git
+bin
+cover.out
+cover.html
+.env
+*.md
+google-sheets
+docs
+.idea
+.vscode

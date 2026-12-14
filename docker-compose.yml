@@ -1,0 +1,74 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendwise
+      POSTGRES_PASSWORD: spendwise
+      POSTGRES_DB: spendwise
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendwise -d spendwise"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      args:
+        TARGET: migrate
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  auth:
+    build:
+      context: .
+      args:
+        TARGET: auth
+    env_file: .env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    expose:
+      - "9091"
+
+  ledger:
+    build:
+      context: .
+      args:
+        TARGET: ledger
+    env_file: .env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    expose:
+      - "9090"
+
+  gateway:
+    build:
+      context: .
+      args:
+        TARGET: gateway
+    env_file: .env
+    ports:
+      - "18080:8080"
+    depends_on:
+      - auth
+      - ledger
+
+volumes:
+  pgdata:
