@@ -4,68 +4,192 @@ info:
   version: 1.0.0
   contact:
     name: Чепурных Артур
+servers:
+  - url: http://localhost:18080
 paths:
   /ping:
     get:
+      summary: ping
+      security: []
       responses:
         "200":
           description: ok
   /api/auth/register:
     post:
+      summary: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRequest"
       responses:
         "201":
           description: created
+        "400":
+          description: validation
   /api/auth/login:
     post:
+      summary: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRequest"
       responses:
         "200":
-          description: ok
+          description: token
+        "401":
+          description: invalid credentials
   /api/budgets:
     get:
+      summary: list budgets
       responses:
         "200":
           description: ok
     post:
+      summary: upsert budget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BudgetRequest"
       responses:
         "201":
-          description: created
+          description: upserted
+        "400":
+          description: validation
   /api/transactions:
     get:
+      summary: list transactions
       responses:
         "200":
           description: ok
     post:
+      summary: create transaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionRequest"
       responses:
         "201":
           description: created
+        "400":
+          description: validation
         "409":
           description: budget exceeded
-  /api/reports/summary:
-    get:
-      parameters:
-        - name: from
-          in: query
-          required: true
-          schema: { type: string }
-        - name: to
-          in: query
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: ok
   /api/transactions/export.csv:
     get:
+      summary: export CSV
       responses:
         "200":
           description: csv
   /api/transactions/import.csv:
     post:
+      summary: import CSV
+      requestBody:
+        content:
+          text/csv:
+            schema:
+              type: string
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
       responses:
         "200":
-          description: ok
+          description: import report
   /api/transactions/bulk:
     post:
+      summary: bulk create
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/TransactionRequest"
+      responses:
+        "200":
+          description: summary
+  /api/reports/summary:
+    get:
+      summary: report summary
+      parameters:
+        - in: query
+          name: from
+          required: true
+          schema:
+            type: string
+            example: "2026-01-01"
+        - in: query
+          name: to
+          required: true
+          schema:
+            type: string
+            example: "2026-01-31"
       responses:
         "200":
           description: ok
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    AuthRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+        password:
+          type: string
+    BudgetRequest:
+      type: object
+      required: [category, limit]
+      properties:
+        category:
+          type: string
+        limit:
+          type: number
+    TransactionRequest:
+      type: object
+      required: [amount, category, date]
+      properties:
+        amount:
+          type: number
+        category:
+          type: string
+        description:
+          type: string
+        date:
+          type: string
+          example: "2026-01-15"
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  security:
+    - bearerAuth: []
+security:
+  - bearerAuth: []

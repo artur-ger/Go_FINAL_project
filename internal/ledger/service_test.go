@@ -14,7 +14,7 @@ import (
 
 func testService() (*Service, *MemoryStore) {
 	store := NewMemoryStore()
-	svc := NewService(store, MemoryBudget{store}, NopCache{}, time.Minute, 4, nil)
+	svc := NewService(store, MemoryBudget{store}, &NopCache{}, time.Minute, 20*time.Second, 4, nil)
 	return svc, store
 }
 

@@ -21,11 +21,6 @@ type BudgetRepository interface {
 	GetByCategory(ctx context.Context, userID uuid.UUID, category string) (domain.Budget, bool, error)
 }
 
-type ReportCache interface {
-	Get(ctx context.Context, key string) ([]byte, bool, error)
-	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
-	DeleteByUser(ctx context.Context, userID uuid.UUID) error
-}
 
 type ImportError struct {
 	Line    int

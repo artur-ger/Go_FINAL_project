@@ -2,14 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
 	ledgerv1 "spendwise/gen/ledger/v1"
@@ -38,15 +40,19 @@ func main() {
 	}
 	defer pool.Close()
 
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword})
-	defer rdb.Close()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		slog.Error("redis", "err", err)
-		os.Exit(1)
+	var cache ledger.Cache = &ledger.NopCache{}
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	rc, err := ledger.ConnectRedis(pingCtx, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, slog.Default())
+	cancel()
+	if err != nil {
+		slog.Warn("redis unavailable, starting without cache", "err", err)
+	} else {
+		cache = rc
+		defer func() { _ = rc.Close() }()
 	}
 
 	pg := ledger.NewPostgres(pool)
-	svc := ledger.NewService(pg, pg, ledger.NewRedisCache(rdb), cfg.ReportCacheTTL, cfg.BulkWorkers, slog.Default())
+	svc := ledger.NewService(pg, pg, cache, cfg.ReportCacheTTL, cfg.BudgetsCacheTTL, cfg.BulkWorkers, slog.Default())
 
 	lis, err := net.Listen("tcp", cfg.LedgerGRPCListen)
 	if err != nil {
@@ -55,6 +61,19 @@ func main() {
 	}
 	grpcSrv := grpc.NewServer()
 	ledgerv1.RegisterLedgerServiceServer(grpcSrv, ledger.NewGRPCServer(svc))
+
+	metricsMux := http.NewServeMux()
+	metricsMux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(svc.CacheStats())
+	})
+	metricsSrv := &http.Server{Addr: cfg.MetricsHTTPAddr, Handler: metricsMux, ReadHeaderTimeout: 3 * time.Second}
+	go func() {
+		slog.Info("ledger metrics listening", "addr", cfg.MetricsHTTPAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("metrics http", "err", err)
+		}
+	}()
 
 	go func() {
 		slog.Info("ledger gRPC listening", "addr", cfg.LedgerGRPCListen)
@@ -68,4 +87,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	grpcSrv.GracefulStop()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelShutdown()
+	_ = metricsSrv.Shutdown(shutdownCtx)
 }

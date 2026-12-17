@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,23 +19,81 @@ import (
 	"spendwise/internal/domain"
 )
 
-type Service struct {
-	tx     TransactionRepository
-	budget BudgetRepository
-	cache  ReportCache
-	ttl    time.Duration
-	workers int
-	log    *slog.Logger
+type CacheStats struct {
+	Hits             int64 `json:"hits"`
+	Misses           int64 `json:"misses"`
+	GetErrors        int64 `json:"get_errors"`
+	SetErrors        int64 `json:"set_errors"`
+	InvalidateErrors int64 `json:"invalidate_errors"`
 }
 
-func NewService(tx TransactionRepository, budget BudgetRepository, cache ReportCache, ttl time.Duration, workers int, log *slog.Logger) *Service {
+type Service struct {
+	tx         TransactionRepository
+	budget     BudgetRepository
+	cache      Cache
+	reportTTL  time.Duration
+	budgetsTTL time.Duration
+	workers    int
+	log        *slog.Logger
+
+	localReportVer map[uuid.UUID]*atomic.Int64
+	verMu          sync.Mutex
+
+	hits             atomic.Int64
+	misses           atomic.Int64
+	getErrors        atomic.Int64
+	setErrors        atomic.Int64
+	invalidateErrors atomic.Int64
+}
+
+func NewService(tx TransactionRepository, budget BudgetRepository, cache Cache, reportTTL, budgetsTTL time.Duration, workers int, log *slog.Logger) *Service {
 	if workers < 1 {
 		workers = 1
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{tx: tx, budget: budget, cache: cache, ttl: ttl, workers: workers, log: log}
+	if cache == nil {
+		cache = &NopCache{}
+	}
+	if budgetsTTL <= 0 {
+		budgetsTTL = 20 * time.Second
+	}
+	if reportTTL <= 0 {
+		reportTTL = 30 * time.Second
+	}
+	return &Service{
+		tx:             tx,
+		budget:         budget,
+		cache:          cache,
+		reportTTL:      reportTTL,
+		budgetsTTL:     budgetsTTL,
+		workers:        workers,
+		log:            log,
+		localReportVer: map[uuid.UUID]*atomic.Int64{},
+	}
+}
+
+func ReportSummaryKey(userID uuid.UUID, from, to string, ver int64) string {
+	return fmt.Sprintf("report:summary:v%d:%s:%s:%s", ver, userID.String(), from, to)
+}
+
+func BudgetsKey(userID uuid.UUID) string {
+	return "budgets:" + userID.String()
+}
+
+func reportVerKey(userID uuid.UUID) string {
+	return "report:ver:" + userID.String()
+}
+
+func (s *Service) CacheStats() CacheStats {
+	return CacheStats{
+		Hits:             s.hits.Load(),
+		Misses:           s.misses.Load(),
+		GetErrors:        s.getErrors.Load(),
+		SetErrors:        s.setErrors.Load(),
+		InvalidateErrors: s.invalidateErrors.Load(),
+	}
 }
 
 func (s *Service) CreateTransaction(ctx context.Context, in domain.NewTransaction) (domain.Transaction, error) {
@@ -72,7 +131,7 @@ func (s *Service) CreateTransaction(ctx context.Context, in domain.NewTransactio
 	if err := s.tx.Create(ctx, tx); err != nil {
 		return domain.Transaction{}, err
 	}
-	_ = s.cache.DeleteByUser(ctx, in.UserID)
+	s.bumpReportVer(ctx, in.UserID)
 	return tx, nil
 }
 
@@ -96,12 +155,47 @@ func (s *Service) UpsertBudget(ctx context.Context, userID uuid.UUID, category s
 	if err != nil {
 		return domain.Budget{}, err
 	}
-	_ = s.cache.DeleteByUser(ctx, userID)
+	if err := s.cache.Del(ctx, BudgetsKey(userID)); err != nil {
+		s.invalidateErrors.Add(1)
+		s.log.Warn("budgets cache invalidate failed", "err", err)
+	} else {
+		s.log.Info("cache invalidated", "key", BudgetsKey(userID))
+	}
+	s.bumpReportVer(ctx, userID)
 	return out, nil
 }
 
 func (s *Service) ListBudgets(ctx context.Context, userID uuid.UUID) ([]domain.Budget, error) {
-	return s.budget.ListBudgets(ctx, userID)
+	key := BudgetsKey(userID)
+	if raw, hit, err := s.cache.Get(ctx, key); err != nil {
+		s.getErrors.Add(1)
+		s.log.Warn("budgets cache get failed", "err", err)
+	} else if hit {
+		var items []domain.Budget
+		if json.Unmarshal(raw, &items) == nil {
+			s.hits.Add(1)
+			s.log.Info("cache hit", "key", key)
+			return items, nil
+		}
+		s.log.Warn("budgets cache value corrupted", "key", key)
+	} else {
+		s.log.Info("cache miss", "key", key)
+	}
+	s.misses.Add(1)
+
+	items, err := s.budget.ListBudgets(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if raw, err := json.Marshal(items); err == nil {
+		if err := s.cache.Set(ctx, key, raw, s.budgetsTTL); err != nil {
+			s.setErrors.Add(1)
+			s.log.Warn("budgets cache set failed", "err", err)
+		} else {
+			s.log.Info("cache set", "key", key, "ttl", s.budgetsTTL.String())
+		}
+	}
+	return items, nil
 }
 
 func (s *Service) Summary(ctx context.Context, userID uuid.UUID, fromStr, toStr string) (domain.Summary, error) {
@@ -116,19 +210,25 @@ func (s *Service) Summary(ctx context.Context, userID uuid.UUID, fromStr, toStr 
 	if to.Before(from) {
 		return domain.Summary{}, domain.ErrInvalidPeriod
 	}
-	key := fmt.Sprintf("report:%s:%s:%s", userID.String(), fromStr, toStr)
-	if raw, hit, err := s.cache.Get(ctx, key); err == nil && hit {
+
+	ver := s.reportVer(ctx, userID)
+	key := ReportSummaryKey(userID, fromStr, toStr, ver)
+	if raw, hit, err := s.cache.Get(ctx, key); err != nil {
+		s.getErrors.Add(1)
+		s.log.Warn("report cache get failed", "err", err)
+	} else if hit {
 		var sum domain.Summary
 		if json.Unmarshal(raw, &sum) == nil {
 			sum.CacheHit = true
-			s.log.Info("report cache hit", "key", key, "user_id", userID.String())
+			s.hits.Add(1)
+			s.log.Info("cache hit", "key", key, "user_id", userID.String())
 			return sum, nil
 		}
-	} else if err != nil {
-		s.log.Warn("report cache get failed", "err", err)
+		s.log.Warn("report cache value corrupted", "key", key)
 	} else {
-		s.log.Info("report cache miss", "key", key, "user_id", userID.String())
+		s.log.Info("cache miss", "key", key, "user_id", userID.String())
 	}
+	s.misses.Add(1)
 
 	end := to.Add(24*time.Hour - time.Nanosecond)
 	spent, err := s.tx.SumByCategory(ctx, userID, from, end)
@@ -145,12 +245,54 @@ func (s *Service) Summary(ctx context.Context, userID uuid.UUID, fromStr, toStr 
 	}
 	sum := domain.BuildSummary(fromStr, toStr, spent, bmap)
 	if raw, err := json.Marshal(sum); err == nil {
-		if err := s.cache.Set(ctx, key, raw, s.ttl); err != nil {
+		if err := s.cache.Set(ctx, key, raw, s.reportTTL); err != nil {
+			s.setErrors.Add(1)
 			s.log.Warn("report cache set failed", "err", err)
+		} else {
+			s.log.Info("cache set", "key", key, "ttl", s.reportTTL.String())
 		}
 	}
 	sum.CacheHit = false
 	return sum, nil
+}
+
+func (s *Service) localVer(userID uuid.UUID) *atomic.Int64 {
+	s.verMu.Lock()
+	defer s.verMu.Unlock()
+	if v, ok := s.localReportVer[userID]; ok {
+		return v
+	}
+	v := &atomic.Int64{}
+	s.localReportVer[userID] = v
+	return v
+}
+
+func (s *Service) reportVer(ctx context.Context, userID uuid.UUID) int64 {
+	local := s.localVer(userID).Load()
+	raw, hit, err := s.cache.Get(ctx, reportVerKey(userID))
+	if err != nil {
+		s.getErrors.Add(1)
+		return local
+	}
+	if !hit {
+		return local
+	}
+	v, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil {
+		return local
+	}
+	if v > local {
+		return v
+	}
+	return local
+}
+
+func (s *Service) bumpReportVer(ctx context.Context, userID uuid.UUID) {
+	s.localVer(userID).Add(1)
+	if _, err := s.cache.Incr(ctx, reportVerKey(userID)); err != nil {
+		s.invalidateErrors.Add(1)
+		s.log.Warn("report ver incr failed", "err", err)
+	}
 }
 
 func (s *Service) ExportCSV(ctx context.Context, userID uuid.UUID) ([]byte, error) {

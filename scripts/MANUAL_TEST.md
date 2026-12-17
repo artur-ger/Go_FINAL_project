@@ -1,10 +1,10 @@
-# Ручная проверка (для тебя и преподавателя)
+# Ручные проверки
 
 Автор: Чепурных Артур
 
-Базовый URL: `http://localhost:18080`
+Base: `http://localhost:18080`
 
-## 0. Поднять
+## Старт
 
 ```bash
 cp .env.example .env
@@ -12,9 +12,7 @@ docker compose up --build
 curl http://localhost:18080/ping
 ```
 
-Ожидание: `{"status":"ok"}`
-
-## 1. JWT
+## Auth
 
 ```bash
 BASE=http://localhost:18080
@@ -27,11 +25,10 @@ TOKEN=$(curl -s -X POST $BASE/api/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"email":"me@example.com","password":"password1"}' | jq -r .access_token)
 
-# без токена → 401
 curl -i $BASE/api/transactions
 ```
 
-## 2. Бюджеты и транзакции
+## Бюджеты и транзакции
 
 ```bash
 curl -s -X POST $BASE/api/budgets \
@@ -44,13 +41,12 @@ curl -s -X POST $BASE/api/transactions \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"amount":40,"category":"food","description":"lunch","date":"2026-01-12"}'
 
-# валидация → 400
 curl -i -X POST $BASE/api/transactions \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"amount":0,"category":"food","date":"2026-01-12"}'
 ```
 
-## 3. Превышение бюджета → 409
+## Превышение бюджета (409)
 
 ```bash
 curl -i -X POST $BASE/api/transactions \
@@ -58,24 +54,26 @@ curl -i -X POST $BASE/api/transactions \
   -d '{"amount":70,"category":"food","date":"2026-01-12"}'
 ```
 
-Потом `GET /api/transactions` — лишней записи быть не должно.
-
-## 4. Отчёт и кеш Redis
+## Отчёт и Redis
 
 ```bash
 curl -s "$BASE/api/reports/summary?from=2026-01-01&to=2026-01-31" \
   -H "Authorization: Bearer $TOKEN"
-# cache_hit: false
 
 curl -s "$BASE/api/reports/summary?from=2026-01-01&to=2026-01-31" \
   -H "Authorization: Bearer $TOKEN"
-# cache_hit: true
 
-docker compose logs ledger --tail=30
-# report cache miss / report cache hit
+curl -s $BASE/api/budgets -H "Authorization: Bearer $TOKEN"
+curl -s $BASE/api/budgets -H "Authorization: Bearer $TOKEN"
+
+curl -s http://localhost:19093/metrics
+docker compose logs ledger --tail=40
 ```
 
-## 5. CSV
+Ключи: `report:summary:v<n>:<user>:<from>:<to>`, `budgets:<user>`.  
+Инвалидация отчёта: `INCR report:ver:<user>`.
+
+## CSV
 
 ```bash
 curl -s $BASE/api/transactions/export.csv -H "Authorization: Bearer $TOKEN"
@@ -84,7 +82,7 @@ curl -s -X POST $BASE/api/transactions/import.csv \
   -H "Authorization: Bearer $TOKEN" --data-binary @testdata/transactions.csv
 ```
 
-## 6. Данные переживают рестарт
+## Рестарт
 
 ```bash
 docker compose restart ledger gateway
@@ -92,15 +90,9 @@ curl -s $BASE/api/transactions -H "Authorization: Bearer $TOKEN"
 curl -s $BASE/api/budgets -H "Authorization: Bearer $TOKEN"
 ```
 
-## 7. Google Таблицы
+## Google Таблицы
 
-1. Создать таблицу, листы `Transactions`, `Budgets`, `Report`.
-2. Вставить `google-sheets/Code.gs`.
-3. `ngrok http 18080` → в меню Spendwise указать URL.
-4. Login → отправить транзакцию → Load report.
-
-## 8. Автотест рубрики
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\rubric_check.ps1
-```
+1. Листы `Transactions`, `Budgets`, `Report`.
+2. Apps Script: `google-sheets/Code.gs`.
+3. Туннель: `ngrok http 18080`.
+4. Spendwise: URL API → Login → транзакция / отчёт.
